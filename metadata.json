@@ -1,0 +1,6 @@
+{
+  "name": "XAUUSD Orderflow Guard",
+  "description": "Real-time XAUUSD M15/M5 entry, invalidation, and orderflow context decision desk for Malaysian SNR traders.",
+  "requestFramePermissions": ["display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
