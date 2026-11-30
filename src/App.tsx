@@ -115,9 +115,118 @@ export default function App() {
     return () => clearInterval(id);
   }, [cooldownUntil]);
 
+  const fetchDirectPublicMarket = useCallback(async (): Promise<MarketSnapshot> => {
+    const [spotRes, k5Res, k15Res] = await Promise.all([
+      fetch('https://api.gold-api.com/price/XAU').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch('https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=5m&limit=48').then((r) => r.json()),
+      fetch('https://api.binance.com/api/v3/klines?symbol=PAXGUSDT&interval=15m&limit=48').then((r) => r.json()),
+    ]);
+
+    const parseKlines = (rows: any[], offset: number) =>
+      rows.map((k: any) => {
+        const vol = Number(k[5]) || 0;
+        const buyVol = Number(k[9]) || 0;
+        return {
+          time: Math.floor(Number(k[0]) / 1000),
+          open: Number((Number(k[1]) + offset).toFixed(2)),
+          high: Number((Number(k[2]) + offset).toFixed(2)),
+          low: Number((Number(k[3]) + offset).toFixed(2)),
+          close: Number((Number(k[4]) + offset).toFixed(2)),
+          volume: vol,
+          deltaProxy: Number((buyVol - Math.max(0, vol - buyVol)).toFixed(2)),
+        };
+      });
+
+    const lastPaxg = Number(k5Res[k5Res.length - 1]?.[4] || 0);
+    const spotPrice = spotRes?.price ? Number(Number(spotRes.price).toFixed(2)) : lastPaxg;
+    const offset = spotPrice && lastPaxg ? spotPrice - lastPaxg : 0;
+
+    const m5Candles = parseKlines(k5Res, offset);
+    const m15Candles = parseKlines(k15Res, offset);
+
+    const calcEma = (vals: number[], period: number) => {
+      if (!vals.length) return 0;
+      const k = 2 / (period + 1);
+      let e = vals[0];
+      for (let i = 1; i < vals.length; i++) e = vals[i] * k + e * (1 - k);
+      return Number(e.toFixed(2));
+    };
+
+    const m15Close = m15Candles[m15Candles.length - 1]?.close ?? spotPrice;
+    const m5Close = m5Candles[m5Candles.length - 1]?.close ?? spotPrice;
+    const m15Ema20 = calcEma(m15Candles.map((c) => c.close), 20);
+    const m15Ema50 = calcEma(m15Candles.map((c) => c.close), 50);
+    const m5Ema20 = calcEma(m5Candles.map((c) => c.close), 20);
+    const m5Ema50 = calcEma(m5Candles.map((c) => c.close), 50);
+
+    const recent12 = k5Res.slice(-12);
+    const totV = recent12.reduce((a: number, k: any) => a + (Number(k[5]) || 0), 0);
+    const totB = recent12.reduce((a: number, k: any) => a + (Number(k[9]) || 0), 0);
+    const netDeltaPercent = totV > 0 ? Number((((totB / totV) * 100 - 50) * 2).toFixed(1)) : 0;
+
+    return {
+      symbol: 'XAUUSD',
+      spotPrice,
+      futuresPrice: spotPrice,
+      spreadNote: `Direct Spot XAU $${spotPrice.toFixed(2)} (Static Host Mode)`,
+      updatedAt: spotRes?.updatedAt || new Date().toISOString(),
+      session: {
+        name: 'LONDON_NY_OVERLAP',
+        volatilityRisk: 'NORMAL',
+        guidance: 'Static host mode: live XAU spot & PAXG orderflow active.',
+      },
+      orderflowProxy: {
+        netDeltaPercent,
+        bias: netDeltaPercent > 12 ? 'BUY_AGGRESSION' : netDeltaPercent < -12 ? 'SELL_AGGRESSION' : 'BALANCED',
+        last5mBuyRatio: totV > 0 ? Number(((totB / totV) * 100).toFixed(1)) : 50,
+      },
+      m15: {
+        timeframe: '15m',
+        bias: m15Close > m15Ema20 && m15Ema20 > m15Ema50 ? 'BULLISH' : m15Close < m15Ema20 && m15Ema20 < m15Ema50 ? 'BEARISH' : 'RANGING',
+        structureNote: 'Live M15 EMA20/50 alignment.',
+        ema20: m15Ema20,
+        ema50: m15Ema50,
+        atr: 3.5,
+        lastClose: m15Close,
+        candles: m15Candles,
+      },
+      m5: {
+        timeframe: '5m',
+        bias: m5Close > m5Ema20 && m5Ema20 > m5Ema50 ? 'BULLISH' : m5Close < m5Ema20 && m5Ema20 < m5Ema50 ? 'BEARISH' : 'RANGING',
+        structureNote: 'Live M5 EMA20/50 alignment.',
+        ema20: m5Ema20,
+        ema50: m5Ema50,
+        atr: 1.8,
+        lastClose: m5Close,
+        candles: m5Candles,
+      },
+      keyLevels: [
+        {
+          price: Number(Math.max(...m15Candles.map((c) => c.high)).toFixed(2)),
+          type: 'session_high',
+          label: 'Recent High',
+          strength: 'strong',
+        },
+        {
+          price: Number(Math.min(...m15Candles.map((c) => c.low)).toFixed(2)),
+          type: 'session_low',
+          label: 'Recent Low',
+          strength: 'strong',
+        },
+      ],
+    };
+  }, []);
+
   const fetchMarket = useCallback(async () => {
     try {
       const res = await fetch('/api/market/xauusd');
+      const isJson = res.headers.get('content-type')?.includes('application/json');
+      if (res.status === 404 || !isJson) {
+        const direct = await fetchDirectPublicMarket();
+        setMarket(direct);
+        setMarketError(null);
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Failed to load market snapshot');
@@ -129,17 +238,18 @@ export default function App() {
     } finally {
       setMarketLoading(false);
     }
-  }, []);
+  }, [fetchDirectPublicMarket]);
 
   const fetchPlatformState = useCallback(async () => {
     try {
       const res = await fetch('/api/platform/state');
-      if (res.ok) {
+      const isJson = res.headers.get('content-type')?.includes('application/json');
+      if (res.ok && isJson) {
         const data = await res.json();
         setPlatformState(data);
       }
     } catch {
-      // ignore transient state polling error
+      // ignore on static hosting
     }
   }, []);
 
@@ -160,6 +270,12 @@ export default function App() {
     setMacroError(null);
     try {
       const res = await fetch('/api/market/news-context');
+      const isJson = res.headers.get('content-type')?.includes('application/json');
+      if (res.status === 404 || !isJson) {
+        throw new Error(
+          'Live macro news grounding requires the Node.js server (run `npm run dev` or host on Render/Railway/AI Studio).'
+        );
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Failed to check macro news');
@@ -191,6 +307,14 @@ export default function App() {
             language,
           }),
         });
+        const isJson = res.headers.get('content-type')?.includes('application/json');
+        if (res.status === 404 || !isJson) {
+          throw new Error(
+            language === 'si'
+              ? 'GitHub Pages wala Node.js backend nathi nisa AI chart analysis run wenne naha. Full AI + Webhook features ganna app eka Render/Railway wala ho AI Studio Shared URL eken open karanna.'
+              : 'Static hosting (GitHub Pages) does not run the Node.js Gemini backend. Use the Shared App URL or deploy the Node server (Render/Railway) for AI chart reading & webhooks.'
+          );
+        }
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error || 'Analysis request failed');
@@ -213,33 +337,71 @@ export default function App() {
     timeframe: 'M15' | 'M5';
     label: string;
   }) => {
-    const res = await fetch('/api/platform/levels', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(lvl),
-    });
-    if (res.ok) {
-      const next = await res.json();
-      setPlatformState(next);
+    try {
+      const res = await fetch('/api/platform/levels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(lvl),
+      });
+      const isJson = res.headers.get('content-type')?.includes('application/json');
+      if (res.ok && isJson) {
+        const next = await res.json();
+        setPlatformState(next);
+        return;
+      }
+    } catch {
+      // fallback to local state when hosted statically
     }
+    setPlatformState((prev) => ({
+      ...prev,
+      connected: true,
+      connectionMethod: 'MANUAL',
+      lastSyncedAt: new Date().toISOString(),
+      syncedLevels: [
+        {
+          id: `local-${Date.now()}`,
+          ...lvl,
+          status: 'ACTIVE',
+          recommendedAction: 'Watching live spot proximity',
+        },
+        ...prev.syncedLevels,
+      ],
+    }));
   };
 
   const handleDeleteLevel = async (id: string) => {
-    const res = await fetch(`/api/platform/levels/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
-    if (res.ok) {
-      const next = await res.json();
-      setPlatformState(next);
+    try {
+      const res = await fetch(`/api/platform/levels/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const isJson = res.headers.get('content-type')?.includes('application/json');
+      if (res.ok && isJson) {
+        const next = await res.json();
+        setPlatformState(next);
+        return;
+      }
+    } catch {
+      // fallback local
     }
+    setPlatformState((prev) => ({
+      ...prev,
+      syncedLevels: prev.syncedLevels.filter((l) => l.id !== id),
+    }));
   };
 
   const handleClearPlatformState = async () => {
-    const res = await fetch('/api/platform/clear', { method: 'POST' });
-    if (res.ok) {
-      const next = await res.json();
-      setPlatformState(next);
+    try {
+      const res = await fetch('/api/platform/clear', { method: 'POST' });
+      const isJson = res.headers.get('content-type')?.includes('application/json');
+      if (res.ok && isJson) {
+        const next = await res.json();
+        setPlatformState(next);
+        return;
+      }
+    } catch {
+      // fallback local
     }
+    setPlatformState(EMPTY_PLATFORM_STATE);
   };
 
   const handleNewCheck = () => {
